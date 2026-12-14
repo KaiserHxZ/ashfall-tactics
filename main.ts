@@ -22,10 +22,101 @@ import { DOSSIER_MAX_BYTES, DOSSIER_MAX_IMAGES, DossierError, GAME_PATH_MAX_BYTE
 const here = fileURLToPath(new URL('.', import.meta.url));
 const out = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
 
+// ---- entry hand-in checks and summary (authored for this entry) ----
+//
+// The dossier builder below enforces the scorer's caps, but only after the
+// files have been copied. Checking the screenshots up front catches the most
+// common hand-in mistake (wrong count, or one image over the size cap) before
+// anything is written to the output directory, and the summary line at the
+// end makes a local run easy to eyeball: what actually got handed in.
+
+const SCREENSHOT_MIN_COUNT = 3;
+const SCREENSHOT_MAX_COUNT = 4;
+const SCREENSHOT_MAX_BYTES = 256 * 1024; // 256 KiB, matching the scorer's cap
+const SCREENSHOT_EXTENSIONS = new Set(['.png', '.jpg', '.jpeg']);
+
+interface TreeMeasure {
+  files: number;
+  bytes: number;
+}
+
+/** Count the plain files under `dir` (recursively) and sum their sizes. */
+function measureTree(dir: string): TreeMeasure {
+  const total: TreeMeasure = { files: 0, bytes: 0 };
+  if (!existsSync(dir)) return total;
+  for (const entry of readdirSync(dir, { withFileTypes: true })) {
+    const path = join(dir, entry.name);
+    if (entry.isDirectory()) {
+      const nested = measureTree(path);
+      total.files += nested.files;
+      total.bytes += nested.bytes;
+    } else if (entry.isFile()) {
+      total.files += 1;
+      total.bytes += lstatSync(path).size;
+    }
+  }
+  return total;
+}
+
+/** Human-friendly byte count for the summary line, e.g. 543,498 B or 531 KiB. */
+function formatBytes(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`;
+  const kib = bytes / 1024;
+  if (kib < 1024) return `${kib.toFixed(1)} KiB`;
+  return `${(kib / 1024).toFixed(2)} MiB`;
+}
+
+/**
+ * Refuse to hand in unless screenshots/ holds 3-4 PNG/JPEG images, each at
+ * most 256 KiB. Throws an Error naming every problem found, so a local run
+ * shows all of them at once instead of one fix per run.
+ */
+function validateScreenshots(dir: string): void {
+  const problems: string[] = [];
+  if (!existsSync(dir)) {
+    throw new Error(`screenshots/ is missing: expected ${SCREENSHOT_MIN_COUNT}-${SCREENSHOT_MAX_COUNT} PNG or JPEG images beside main.ts`);
+  }
+  const names = readdirSync(dir, { withFileTypes: true })
+    .filter((entry) => entry.isFile() && !entry.name.startsWith('.'))
+    .map((entry) => entry.name)
+    .sort();
+  const images = names.filter((name) => {
+    const dot = name.lastIndexOf('.');
+    return dot > 0 && SCREENSHOT_EXTENSIONS.has(name.slice(dot).toLowerCase());
+  });
+  for (const name of names) {
+    if (!images.includes(name)) problems.push(`screenshots/${name} is not a PNG or JPEG image`);
+  }
+  if (images.length < SCREENSHOT_MIN_COUNT || images.length > SCREENSHOT_MAX_COUNT) {
+    problems.push(
+      `screenshots/ holds ${images.length} image(s), expected ${SCREENSHOT_MIN_COUNT}-${SCREENSHOT_MAX_COUNT}: ${images.join(', ') || '(none)'}`,
+    );
+  }
+  for (const name of images) {
+    const bytes = lstatSync(join(dir, name)).size;
+    if (bytes > SCREENSHOT_MAX_BYTES) {
+      problems.push(`screenshots/${name} is ${formatBytes(bytes)}, over the ${formatBytes(SCREENSHOT_MAX_BYTES)} per-image cap`);
+    }
+  }
+  if (problems.length > 0) {
+    throw new Error(`screenshot check failed:\n  ${problems.join('\n  ')}`);
+  }
+}
+
+validateScreenshots(join(here, 'screenshots'));
+
 mkdirSync(out, { recursive: true });
 cpSync(join(here, 'game'), join(out, 'game'), { recursive: true });
 mkdirSync(join(out, 'screenshots'), { recursive: true });
 if (existsSync(join(here, 'screenshots'))) cpSync(join(here, 'screenshots'), join(out, 'screenshots'), { recursive: true });
+
+// One-line hand-in summary, measured from what was actually copied.
+const gameMeasure = measureTree(join(out, 'game'));
+const shotsMeasure = measureTree(join(out, 'screenshots'));
+console.log(
+  `handed in: game/ ${gameMeasure.files} file(s), ${formatBytes(gameMeasure.bytes)}; ` +
+    `screenshots/ ${shotsMeasure.files} image(s), ${formatBytes(shotsMeasure.bytes)}`,
+);
 
 // The scorer's own caps (reference/gate.json): only text_max_bytes shapes the bytes; the others refuse an entry the
 // scorer would refuse (more than 4 screenshots or one over 256 KiB; more than 993 files in game/ or 48 MiB of game
